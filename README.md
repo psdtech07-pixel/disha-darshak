@@ -4,6 +4,20 @@ Disha Darshak is a camera-based AprilTag localization application for a
 700 × 300 mm tabletop workspace, with offline video replay and a warehouse
 digital-twin simulation.
 
+## One-Line Quick Install
+
+### Linux / macOS
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/psdtech07-pixel/disha-darshak/main/scripts/install.sh | bash
+```
+
+### Windows PowerShell
+
+```powershell
+irm https://raw.githubusercontent.com/psdtech07-pixel/disha-darshak/main/scripts/install.ps1 | iex
+```
+
 ## Features
 
 - Detects AprilTag 36h11 reference tags 0–11 and tagged objects 20–39.
