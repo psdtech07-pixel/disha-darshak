@@ -14,23 +14,6 @@ detection. Select a detected source in the camera dropdown, or use **Refresh
 Cameras** after connecting a device. On Windows, OpenCV may expose indices
 without descriptive device names.
 
-For a demo without a camera, start `gantry_app.py --video path/to/clip.mp4` or
+For a demo without a camera, start `python main.py --video path/to/clip.mp4` or
 use **Load Video File**. Use footage showing the same board geometry and tag
 layout as the configured calibration.
-
-## ESP32 stepper firmware
-
-The source is in `firmware/esp32_gantry/esp32_gantry.ino`. The firmware uses
-GPIO 12 for direction, GPIO 14 for step, and serial at 115200 baud. Confirm
-that these pins match the connected driver and controller before powering
-hardware.
-
-Supported newline-terminated serial commands:
-
-- `PING` — return the current step position.
-- `ZERO` — set the reported position to zero when idle.
-- `MOVE <signed_steps> <step_interval_us>` — move with a bounded step interval.
-- `STOP` — stop an active move.
-
-The firmware is a separate component; the vision application does not
-automatically drive hardware.

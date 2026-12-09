@@ -1,29 +1,30 @@
-# AprilTag Gantry Localization
+# Disha Darshak
 
-AprilTag-based overhead localization for a 700 × 300 mm gantry workspace,
-with a PySide6 live camera interface, offline video replay, and a warehouse
+Disha Darshak is a camera-based AprilTag localization application for a
+700 × 300 mm tabletop workspace, with offline video replay and a warehouse
 digital-twin simulation.
 
 ## Features
 
 - Detects AprilTag 36h11 reference tags 0–11 and tagged objects 20–39.
-- Estimates object position and heading from the calibrated planar homography.
+- Estimates object position and heading from planar homography calibration.
 - Offers optional untagged-object detection, a rectified view, and CSV export.
-- Discovers cameras on Linux and Windows, with a 1280 × 960 MJPG capture target.
-- Replays local video files through the same vision pipeline as a live camera.
-- Runs the synthetic warehouse simulation using the shared localization code.
-- Includes ESP32 stepper-controller firmware and the printable board template.
+- Discovers webcams on Linux and Windows and requests 1280 × 960 MJPG capture.
+- Processes prerecorded clips through the same localization pipeline as a
+  live camera.
+- Runs the synthetic warehouse simulation on shared localization code.
+- Includes a printable calibration board.
 
 ## Requirements
 
 - Python 3.10 or later
 - Packages listed in [`requirements.txt`](requirements.txt)
-- A camera for live tracking, or a local video file for a demo
+- A webcam, or a prerecorded video for a demo
 
-OpenCV's contrib build is used for AprilTag generation in the simulation. Keep
-only one OpenCV Python distribution installed in a virtual environment.
+The simulation uses OpenCV's contrib modules for AprilTag marker generation.
+Install only one OpenCV Python distribution in your virtual environment.
 
-## Install
+## Quick start
 
 ### Linux
 
@@ -32,7 +33,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-./start.sh
+./scripts/start.sh
 ```
 
 ### Windows 11 (PowerShell)
@@ -42,63 +43,62 @@ py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-.\start.ps1
+.\scripts\start.ps1
 ```
 
 The launch scripts prefer the repository's `.venv`; otherwise they use Python
 available on `PATH`. To choose another interpreter in Bash, set `PYTHON`.
 
-## Run
+## Run the application
 
-Launch the live tracker:
-
-```bash
-./start.sh
-```
-
-Launch directly with a prerecorded feed:
+Launch with a camera:
 
 ```bash
-python gantry_app.py --video path/to/demo_feed.mp4
+python main.py
 ```
 
-The GUI's **Load Video File** button can also open a clip. Playback loops at the
-clip's reported frame rate. Select a camera from the source dropdown; use
-**Refresh Cameras** after plugging in a webcam. On Windows, camera names may
-not be available through OpenCV, so entries are displayed by camera index.
-
-Launch the warehouse simulation:
+Launch with a prerecorded video:
 
 ```bash
-./start_simulation.sh
+python main.py --video path/to/demo.mp4
 ```
 
-On Windows, use `.\start_simulation.ps1`. The simulation renders its own
-overhead frames and sends them through the shared vision-localization helpers.
+The **Load Video File** button opens a clip in the GUI. Replay loops at the
+clip's reported frame rate. Select a camera from the source dropdown and use
+**Refresh Cameras** after plugging in a webcam. On Windows, camera entries may
+be shown by index if the driver does not provide names.
+
+## Run the simulation
+
+```bash
+./scripts/start_simulation.sh
+```
+
+On Windows, run `.\scripts\start_simulation.ps1`. The simulation renders
+synthetic overhead frames and uses the same localization module.
 
 ## Calibration and hardware
 
 Print [`docs/assets/board_template_A1.pdf`](docs/assets/board_template_A1.pdf)
 at 100% scale; do not use "fit to page". See
 [`docs/hardware-and-calibration.md`](docs/hardware-and-calibration.md) for
-board placement and firmware notes.
+board placement and camera calibration details.
 
-## Repository layout
+## Project structure
 
 ```text
-gantry_app.py                 Live tracker and shared vision pipeline
-simulation/simulation.py      Warehouse digital twin
-firmware/esp32_gantry/        ESP32 stepper-controller firmware
-docs/                         Setup and calibration documentation
-archive/                      Superseded tracker versions
-.github/                      Issue templates and CI
+main.py                              Application entry point
+disha_darshak/
+  __init__.py                        Package entry
+  app.py                             Main GUI and overlays
+  camera.py                          Camera/video input and frame normalization
+  localization.py                   AprilTag detection and pose estimation
+simulation/simulation.py             Warehouse digital twin
+scripts/                              Linux and Windows launchers
+docs/                                 Setup and calibration documentation
+archive/                              Superseded tracker implementations
+.github/                              Issue templates and CI
 ```
 
-Runtime CSV logs, local editor configuration, and workspace notes are
-intentionally excluded from version control.
-
-## Contributing and security
-
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md).
-This repository currently has no license grant; contact the repository owner
-before reusing or redistributing its contents.
+Runtime CSV logs, local editor configuration, and workspace notes are excluded
+from version control.

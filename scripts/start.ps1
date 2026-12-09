@@ -4,7 +4,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+$ProjectRoot = Split-Path -Parent $PSScriptRoot
+$python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
 if (-not (Test-Path $python)) {
     $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
     if ($null -eq $pythonCommand) {
@@ -14,5 +15,5 @@ if (-not (Test-Path $python)) {
     $python = $pythonCommand.Source
 }
 
-& $python (Join-Path $PSScriptRoot "gantry_app.py") @AppArgs
+& $python (Join-Path $ProjectRoot "main.py") @AppArgs
 exit $LASTEXITCODE

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 if [[ -n "${PYTHON:-}" ]]; then
     PYTHON_EXECUTABLE="$PYTHON"
@@ -16,5 +17,4 @@ else
     exit 1
 fi
 
-echo "[RUN] Launching Disha Darshak vision localization..."
-exec "$PYTHON_EXECUTABLE" "$PROJECT_DIR/gantry_app.py" "$@"
+exec "$PYTHON_EXECUTABLE" "$PROJECT_DIR/simulation/simulation.py" "$@"

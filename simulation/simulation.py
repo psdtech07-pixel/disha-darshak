@@ -2,7 +2,6 @@ import csv
 import heapq
 import sys
 import time
-from collections import deque
 from functools import lru_cache
 from itertools import permutations
 from pathlib import Path
@@ -37,6 +36,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QStackedWidget,
     QTableWidget,
@@ -45,10 +45,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pupil_apriltags import Detector
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import gantry_app
+from disha_darshak import camera, localization
 
 
 FRAME_WIDTH = 1280
@@ -175,38 +173,15 @@ def make_tag_qimage(tag_id):
     ).copy()
 
 
-class VisionCore(gantry_app.GantryTrackerApp):
+class VisionCore(localization.LocalizationMixin):
     """Runs the existing tracker pipeline against the simulation's rendered frame."""
 
     def __init__(self):
-        QMainWindow.__init__(self)
-        self.transform_cache = None
-        self.last_reprojection_error = None
-        self.locked_homography = None
-        self.locked_anchor_centers = {}
-        self.locked_anchors = []
-        self.locked_center_transform = None
-        self.locked_reprojection_error = None
-        self.locked_local_homographies = {}
-        self.homography_candidates = deque(
-            maxlen=gantry_app.HOMOGRAPHY_LOCK_FRAMES
-        )
-        self.candidate_anchor_centers = {}
-        self.tagged_track_states = {}
-        self.untagged_tracks = {}
-        self.next_object_id = 1
+        self.initialize_localization()
         self.detect_untagged_enabled = False
         self.shadow_cutoff_slider = _SimpleValue(30)
         self.spin_min_area = _SimpleValue(150.0)
-        self.spin_max_area = _SimpleValue(gantry_app.OBJECT_MAX_AREA_MM2)
-        self.detector = Detector(
-            families="tag36h11",
-            nthreads=4,
-            quad_decimate=1.0,
-            quad_sigma=0.0,
-            refine_edges=1,
-            decode_sharpening=0.35,
-        )
+        self.spin_max_area = _SimpleValue(localization.OBJECT_MAX_AREA_MM2)
 
     @staticmethod
     def anchor_center_transform(anchors):
@@ -237,11 +212,11 @@ class VisionCore(gantry_app.GantryTrackerApp):
             )
             corners = np.asarray(anchor.corners, dtype=np.float32)
             if center_transform is None:
-                ordered = gantry_app.GantryTrackerApp.tag_corners_in_canonical_order(
+                ordered = localization.LocalizationMixin.tag_corners_in_canonical_order(
                     anchor
                 )
             else:
-                projected = gantry_app.GantryTrackerApp.transform_points(
+                projected = localization.LocalizationMixin.transform_points(
                     corners, center_transform
                 )
                 costs = np.linalg.norm(
@@ -271,7 +246,7 @@ class VisionCore(gantry_app.GantryTrackerApp):
         if (
             transform is not None
             and {anchor.tag_id for anchor in anchors}
-            == set(gantry_app.BOARD_ANCHORS_MM)
+            == set(localization.BOARD_ANCHORS_MM)
         ):
             self.locked_homography = transform
             self.locked_anchors = list(local_anchors)
@@ -287,8 +262,8 @@ class VisionCore(gantry_app.GantryTrackerApp):
         return transform, local_anchors, center_transform, mode, error
 
     def localize(self, frame):
-        gray = gantry_app.frame_to_grayscale(frame)
-        detections = self.detector.detect(gray)
+        gray = camera.frame_to_grayscale(frame)
+        detections = self.detect_tags(gray)
         anchors = sorted(
             [
                 detection
@@ -314,16 +289,11 @@ class VisionCore(gantry_app.GantryTrackerApp):
             )
             if local is None:
                 continue
-            center = self.transform_points(
-                np.asarray(detection.center, dtype=np.float32).reshape(1, 2),
-                local,
-            )[0]
-            if not self.inside_board(center):
+            pose = self.estimate_tag_pose(detection, local)
+            if pose is None:
                 continue
-            corners_px = self.tag_corners_in_canonical_order(detection)
-            corners_mm = self.transform_points(corners_px, local)
-            edge = corners_mm[1] - corners_mm[0]
-            angle = float(np.degrees(np.arctan2(edge[1], edge[0])))
+            center = pose["center_mm"]
+            angle = pose["angle_deg"]
             tag_state = self.tagged_track_states.setdefault(
                 20, {"missed_frames": 0}
             )
@@ -333,9 +303,7 @@ class VisionCore(gantry_app.GantryTrackerApp):
                     "x_mm": float(center[0]),
                     "y_mm": float(center[1]),
                     "angle_deg": angle,
-                    "area_mm2": abs(
-                        float(cv2.contourArea(corners_mm.astype(np.float32)))
-                    ),
+                    "area_mm2": pose["area_mm2"],
                 },
                 360.0,
             )
@@ -355,6 +323,9 @@ class VisionCore(gantry_app.GantryTrackerApp):
                 local_anchors,
                 center_transform,
                 cache,
+                self.shadow_cutoff_slider.value(),
+                self.spin_min_area.value(),
+                self.spin_max_area.value(),
             )
             untagged = self.update_untagged_tracks(found)
         return {
@@ -1075,7 +1046,7 @@ class ManualMissionDialog(QDialog):
 
     def _accept_route(self):
         if self.stops.count() == 0:
-            gantry_app.QMessageBox.warning(
+            QMessageBox.warning(
                 self, "Empty Mission", "Add at least one rack or aisle waypoint."
             )
             return
@@ -1402,7 +1373,7 @@ class SimulationWindow(QMainWindow):
         for x, y, rack_key in waypoints:
             leg = aisle_route(self.route[-1], (x, y))
             if not leg:
-                gantry_app.QMessageBox.warning(
+                QMessageBox.warning(
                     self, "Route Error", f"No aisle route found to ({x:.1f}, {y:.1f})."
                 )
                 self.route = []
@@ -1445,7 +1416,7 @@ class SimulationWindow(QMainWindow):
             return
         for key, (name, sku) in dialog.values().items():
             if not name or not sku:
-                gantry_app.QMessageBox.warning(
+                QMessageBox.warning(
                     self, "Invalid Rack Labels",
                     "Rack IDs and stored item labels cannot be empty.",
                 )
@@ -1560,11 +1531,11 @@ class SimulationWindow(QMainWindow):
 
         for detection in result["detections"]:
             if detection.tag_id in ANCHORS_MM:
-                color = gantry_app.ANCHOR_COLOR_BGR
+                color = localization.ANCHOR_COLOR_BGR
                 label = f"Anchor {detection.tag_id}"
                 thickness = 2
             elif detection.tag_id == 20:
-                color = gantry_app.TAGGED_COLOR_BGR
+                color = localization.TAGGED_COLOR_BGR
                 label = "Rover Tag 20"
                 thickness = 3
             else:
@@ -1574,18 +1545,18 @@ class SimulationWindow(QMainWindow):
             draw_wire(
                 detection["box_px"],
                 f"Carton {object_id}",
-                gantry_app.UNTAGGED_COLOR_BGR,
+                localization.UNTAGGED_COLOR_BGR,
                 2,
             )
         if result["transform"] is not None:
             board_to_warp = np.array([
-                [gantry_app.RECTIFIED_PIXELS_PER_MM, 0, 0],
-                [0, -gantry_app.RECTIFIED_PIXELS_PER_MM, gantry_app.WARP_H],
+                [localization.RECTIFIED_PIXELS_PER_MM, 0, 0],
+                [0, -localization.RECTIFIED_PIXELS_PER_MM, localization.WARP_H],
                 [0, 0, 1],
             ], dtype=np.float64)
             return cv2.warpPerspective(
                 output, board_to_warp @ result["transform"],
-                (gantry_app.WARP_W, gantry_app.WARP_H),
+                (localization.WARP_W, localization.WARP_H),
             )
         return output
 
@@ -1737,7 +1708,7 @@ class SimulationWindow(QMainWindow):
                 "vision_heading_deg", "ground_heading_deg",
             ])
             writer.writerows(self.telemetry)
-        gantry_app.QMessageBox.information(
+        QMessageBox.information(
             self, "CSV Exported", f"Saved telemetry to:\n{path}"
         )
 
