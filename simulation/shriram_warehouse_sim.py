@@ -40,6 +40,10 @@ from PySide6.QtWidgets import (
 WORLD_W = 12.0
 WORLD_H = 8.0
 ORIGIN = (0.8, 0.8)
+CABIN_LEFT = 0.1
+CABIN_TOP = 0.05
+CABIN_WIDTH = 1.4
+CABIN_HEIGHT = 0.9
 RACK_Z_M = 2.0
 FRAME_W = 720
 FRAME_H = 480
@@ -361,9 +365,6 @@ class WarehouseDisplay(QWidget):
         painter.fillRect(overlap, QColor(245, 158, 11, 42))
         painter.setPen(QPen(QColor("#F59E0B"), 1, Qt.PenStyle.DashLine))
         painter.drawRect(overlap)
-        painter.setFont(QFont("Noto Sans", 8, QFont.Weight.Bold))
-        painter.setPen(QColor("#B45309"))
-        painter.drawText(overlap, Qt.AlignmentFlag.AlignCenter, "15% CAMERA OVERLAP")
 
         for lane_x in X_LANES:
             a, b = self._screen(lane_x, 0, world_bounds), self._screen(lane_x, WORLD_H, world_bounds)
@@ -384,10 +385,11 @@ class WarehouseDisplay(QWidget):
             painter.drawRect(zone)
             painter.setFont(QFont("Noto Sans", 8, QFont.Weight.Bold))
             painter.setPen(QColor(CAMERA_COLORS[camera_index]))
-            painter.drawText(zone.adjusted(7, 4, -4, -4),
-                             Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft,
-                             f"{CAMERA_NAMES[camera_index]}  ·  15% overlap")
+            label = QRectF(zone.right() - 72, zone.top() + 4, 66, 14)
+            painter.drawText(label, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                             CAMERA_NAMES[camera_index])
 
+        self._draw_dispatch_cabin(painter, world_bounds)
         for rack in RACKS:
             center = self._screen(rack["x"], rack["y"], world_bounds)
             width = bounds.width() * 0.86 / WORLD_W
@@ -415,14 +417,6 @@ class WarehouseDisplay(QWidget):
                              Qt.AlignmentFlag.AlignCenter, "TAG %02d · Z=2m" % rack["tag"])
 
         self._draw_route_and_rover(painter, world_bounds)
-        origin = self._screen(*ORIGIN, world_bounds)
-        painter.setPen(QPen(QColor("#1D4ED8"), 1.5))
-        painter.setBrush(QColor("#DBEAFE"))
-        painter.drawEllipse(origin, 12, 12)
-        painter.setPen(QColor("#1E3A8A"))
-        painter.setFont(QFont("Noto Sans", 7, QFont.Weight.Bold))
-        painter.drawText(QRectF(origin.x() + 10, origin.y() - 15, 140, 16),
-                         "DISPATCH / PACKING ORIGIN")
         painter.setPen(QColor("#475569"))
         painter.setFont(QFont("Noto Sans", 8))
         painter.drawText(QRectF(bounds.left(), bounds.bottom() + 10, 290, 20),
@@ -430,6 +424,76 @@ class WarehouseDisplay(QWidget):
         painter.drawText(QRectF(bounds.right() - 240, bounds.bottom() + 10, 240, 20),
                          Qt.AlignmentFlag.AlignRight,
                          "Active camera: " + self.window.active_camera_label())
+
+    def _draw_dispatch_cabin(self, painter, bounds):
+        top_left = self._screen(CABIN_LEFT, CABIN_TOP, bounds)
+        bottom_right = self._screen(
+            CABIN_LEFT + CABIN_WIDTH, CABIN_TOP + CABIN_HEIGHT, bounds
+        )
+        cabin = QRectF(top_left, bottom_right)
+        painter.setPen(QPen(QColor("#0F766E"), 2.2))
+        painter.setBrush(QColor("#E2F3EC"))
+        painter.drawRoundedRect(cabin, 4, 4)
+
+        header = QRectF(cabin.left() + 2, cabin.top() + 2, cabin.width() - 4, 13)
+        painter.setPen(QColor("#14532D"))
+        painter.setFont(QFont("Noto Sans", 6, QFont.Weight.Bold))
+        painter.drawText(
+            header, Qt.AlignmentFlag.AlignCenter, "DISPATCH CABIN (ORIGIN)"
+        )
+        painter.setPen(QPen(QColor("#94A3B8"), 0.8))
+        painter.drawLine(
+            QPointF(cabin.left() + 5, header.bottom() + 1),
+            QPointF(cabin.right() - 5, header.bottom() + 1),
+        )
+
+        counter = QRectF(cabin.left() + 3, header.bottom() + 2, cabin.width() - 6, 12)
+        painter.setPen(QColor("#334155"))
+        painter.setFont(QFont("Noto Sans", 6, QFont.Weight.DemiBold))
+        painter.drawText(
+            counter,
+            Qt.AlignmentFlag.AlignCenter,
+            f"Dispatched: {self.window.dispatched_boxes} boxes",
+        )
+
+        row_count = 3 if cabin.height() >= 62 else 2
+        carton_count = min(self.window.dispatched_boxes, 6 * row_count)
+        carton_width, carton_height = 9.0, 7.0
+        spacing_x, spacing_y = 3.0, 2.0
+        first_x = cabin.center().x() - (6 * carton_width + 5 * spacing_x) / 2
+        first_y = counter.bottom() + 3
+        painter.setFont(QFont("Noto Sans", 5))
+        for index in range(carton_count):
+            col, row = index % 6, index // 6
+            carton = QRectF(
+                first_x + col * (carton_width + spacing_x),
+                first_y + row * (carton_height + spacing_y),
+                carton_width,
+                carton_height,
+            )
+            painter.setPen(QPen(QColor("#8B5E34"), 0.8))
+            painter.setBrush(QColor("#D6B38A"))
+            painter.drawRect(carton)
+            painter.drawLine(carton.center().x(), carton.top(),
+                             carton.center().x(), carton.bottom())
+
+        doorway_width = cabin.width() * 0.34
+        door_left = cabin.center().x() - doorway_width / 2
+        door_right = cabin.center().x() + doorway_width / 2
+        painter.setPen(QPen(QColor("#E2F3EC"), 4))
+        painter.drawLine(
+            QPointF(door_left, cabin.bottom()),
+            QPointF(door_right, cabin.bottom()),
+        )
+        painter.setPen(QPen(QColor("#0F766E"), 1.6))
+        painter.drawLine(
+            QPointF(door_left, cabin.bottom() - 1),
+            QPointF(door_left, cabin.bottom() + 3),
+        )
+        painter.drawLine(
+            QPointF(door_right, cabin.bottom() - 1),
+            QPointF(door_right, cabin.bottom() + 3),
+        )
 
     def _draw_route_and_rover(self, painter, bounds):
         path = self.window.route
@@ -459,8 +523,23 @@ class WarehouseDisplay(QWidget):
         painter.restore()
         painter.setPen(QColor("#1E3A8A"))
         painter.setFont(QFont("Noto Sans", 8, QFont.Weight.Bold))
-        painter.drawText(QRectF(rover.x() + 13, rover.y() - 21, 100, 19),
-                         f"{self.window.carried_boxes} BOXES")
+        badge_x, badge_y = rover.x() + 13, rover.y() - 21
+        cabin_left = self._screen(CABIN_LEFT, CABIN_TOP, bounds).x()
+        cabin_top = self._screen(CABIN_LEFT, CABIN_TOP, bounds).y()
+        cabin_right = self._screen(
+            CABIN_LEFT + CABIN_WIDTH, CABIN_TOP, bounds
+        ).x()
+        cabin_bottom = self._screen(
+            CABIN_LEFT, CABIN_TOP + CABIN_HEIGHT, bounds
+        ).y()
+        if (cabin_left <= rover.x() <= cabin_right
+                and cabin_top <= rover.y() <= cabin_bottom):
+            badge_x = cabin_right + 8
+            badge_y = cabin_top + 20
+        painter.drawText(
+            QRectF(badge_x, badge_y, 100, 19),
+            f"{self.window.carried_boxes} BOXES",
+        )
 
     def _draw_rectified(self, painter):
         camera_index = self.window.selected_camera
@@ -591,6 +670,7 @@ class ShriramWarehouseWindow(QMainWindow):
         self.x, self.y = ORIGIN
         self.heading = 0.0
         self.carried_boxes = 0
+        self.dispatched_boxes = 0
         self.trail = [ORIGIN]
         self.mission_active = False
         self.paused = False
@@ -1160,6 +1240,7 @@ class ShriramWarehouseWindow(QMainWindow):
     def _complete_order(self):
         self.mission_active = False
         self.x, self.y = ORIGIN
+        self.dispatched_boxes += self.carried_boxes
         items = []
         for rack_id, quantity in self.order.items():
             rack = self._rack(rack_id)
