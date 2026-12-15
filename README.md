@@ -91,6 +91,16 @@ be shown by index if the driver does not provide names.
 On Windows, run `.\scripts\start_simulation.ps1`. The simulation renders
 synthetic overhead frames and uses the same localization module.
 
+Launch the standalone Shriram Namkeen commercial warehouse demonstration on
+Linux/macOS with:
+
+```bash
+./start_shriram_sim.sh
+```
+
+It includes a 16-rack inventory, multi-camera AprilTag views, autonomous order
+fulfillment, aisle obstruction simulation, and dispatch BOM export.
+
 ## Calibration and hardware
 
 Print [`docs/assets/board_template_A1.pdf`](docs/assets/board_template_A1.pdf)
