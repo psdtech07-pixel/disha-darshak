@@ -1,4 +1,8 @@
 numpy>=1.24
+# Provides the OpenCV-Python API and cv2.aruco required for AprilTag generation.
 opencv-contrib-python>=4.8
 PySide6>=6.5
+matplotlib>=3.7
+scipy>=1.10
 pupil-apriltags>=1.0.4.post11
+pyserial>=3.5

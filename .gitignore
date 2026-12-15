@@ -1,9 +1,12 @@
 # Python
 __pycache__/
 *.py[cod]
+*.pyc
 *.pyd
 .venv/
+.global_env/
 venv/
+.pytest_cache/
 
 # Local editor and environment files
 .vscode/
@@ -16,6 +19,11 @@ context.md
 **/detections_log.csv
 scanned_objects.csv
 simulation/warehouse_telemetry.csv
+exports/*.csv
+tmp_*
+
+# Local logs and temporary outputs
+*.log
 
 # Local OS files
 .DS_Store

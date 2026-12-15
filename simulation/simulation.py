@@ -5,6 +5,7 @@ import time
 from functools import lru_cache
 from itertools import permutations
 from pathlib import Path
+from typing import cast
 
 import cv2
 import numpy as np
@@ -85,6 +86,12 @@ INK = "#263548"
 BLUE = "#2563EB"
 GREEN = "#16A34A"
 ORANGE = "#EA8A24"
+PHYSICAL_CAMERA_ERROR = (
+    "Physical USB Camera not detected or busy — close gantry_app.py or check /dev/video2"
+)
+PHYSICAL_CAMERA_SELECT_MESSAGE = (
+    "Select a camera from the CAMERA menu. Use Refresh Cameras to rescan devices."
+)
 RACKS = [
     {
         "key": "RACK-A01", "name": "RACK-A01", "tag": "TAG-01", "sku": "Servo Motors (SKU-101)",
@@ -336,6 +343,154 @@ class VisionCore(localization.LocalizationMixin):
             "error": error,
             "rover": rover,
             "untagged": untagged,
+        }
+
+
+class PhysicalCameraVision(localization.LocalizationMixin):
+    """Runs the same calibrated board pipeline as the main application."""
+
+    def __init__(self):
+        self.initialize_localization()
+        self.background_frame = None
+        self.shadow_cutoff_slider = _SimpleValue(30)
+        self.spin_min_area = _SimpleValue(150.0)
+        self.spin_max_area = _SimpleValue(localization.OBJECT_MAX_AREA_MM2)
+
+    def reset(self):
+        self.clear_homography_lock()
+        self.transform_cache = None
+        self.last_reprojection_error = None
+        self.tagged_objects.clear()
+        self.tagged_track_states.clear()
+        self.untagged_tracks.clear()
+        self.next_object_id = 1
+
+    def capture_background(self, frame):
+        frame, _ = camera.normalize_frame(frame)
+        self.background_frame = frame.copy()
+        self.untagged_tracks.clear()
+        self.next_object_id = 1
+
+    def clear_background(self):
+        self.background_frame = None
+        self.untagged_tracks.clear()
+        self.next_object_id = 1
+
+    def close(self):
+        self.detector = None
+
+    def process(self, frame):
+        frame, gray = camera.normalize_frame(frame)
+        detections = cast(list, self.detect_tags(gray))
+        anchors = sorted(
+            (
+                detection for detection in detections
+                if detection.tag_id in localization.BOARD_ANCHORS_MM
+            ),
+            key=lambda anchor: anchor.tag_id,
+        )
+        transform, local_anchors, center_transform, mode, error = (
+            self.resolve_homography(anchors)
+        )
+        local_cache = (
+            self.locked_local_homographies
+            if self.locked_homography is not None
+            else {}
+        )
+
+        current_tagged = {}
+        tagged_detections = {}
+        if transform is not None:
+            for detection in detections:
+                if detection.tag_id not in localization.TAGGED_OBJECT_IDS:
+                    continue
+                local_transform = self.local_homography(
+                    detection.center,
+                    local_anchors,
+                    center_transform,
+                    local_cache,
+                )
+                if local_transform is None:
+                    continue
+                pose = self.estimate_tag_pose(detection, local_transform)
+                if pose is None:
+                    continue
+                track = self.tagged_track_states.setdefault(
+                    detection.tag_id, {"missed_frames": 0}
+                )
+                track["missed_frames"] = 0
+                stable = self.update_display_filter(
+                    track,
+                    {
+                        "x_mm": float(pose["center_mm"][0]),
+                        "y_mm": float(pose["center_mm"][1]),
+                        "angle_deg": pose["angle_deg"],
+                        "area_mm2": pose["area_mm2"],
+                    },
+                    360.0,
+                )
+                current_tagged[detection.tag_id] = {
+                    "label": f"Tag #{detection.tag_id}",
+                    "type": "Tagged",
+                    **stable,
+                }
+                tagged_detections[detection.tag_id] = {
+                    "detection": detection,
+                    "pose": stable,
+                }
+
+        self.tagged_objects = current_tagged
+        for tag_id in list(self.tagged_track_states):
+            if tag_id not in current_tagged:
+                track = self.tagged_track_states[tag_id]
+                track["missed_frames"] += 1
+                if track["missed_frames"] > localization.OBJECT_MAX_MISSED_FRAMES:
+                    del self.tagged_track_states[tag_id]
+
+        visible_untagged = []
+        if transform is not None:
+            segmentation_frame = frame
+            segmentation_gray = gray
+            if self.background_frame is not None:
+                background = self.background_frame
+                if background.shape[:2] != frame.shape[:2]:
+                    background = cv2.resize(
+                        background, (frame.shape[1], frame.shape[0])
+                    )
+                segmentation_frame = cv2.absdiff(frame, background)
+                segmentation_gray = cv2.cvtColor(
+                    segmentation_frame, cv2.COLOR_BGR2GRAY
+                )
+            untagged_detections = self.detect_untagged_objects(
+                segmentation_gray,
+                segmentation_frame,
+                transform,
+                detections,
+                local_anchors,
+                center_transform,
+                local_cache,
+                self.shadow_cutoff_slider.value(),
+                self.spin_min_area.value(),
+                self.spin_max_area.value(),
+            )
+            visible_untagged = self.update_untagged_tracks(untagged_detections)
+
+        pose = current_tagged.get(20)
+        if pose is None and current_tagged:
+            pose = current_tagged[min(current_tagged)]
+        if pose is None and visible_untagged:
+            pose = visible_untagged[0][2]
+
+        return {
+            "detections": detections,
+            "anchors": anchors,
+            "transform": transform,
+            "mode": mode,
+            "error": error,
+            "rover": pose,
+            "tagged": current_tagged,
+            "tagged_detections": tagged_detections,
+            "untagged": visible_untagged,
         }
 
 
@@ -927,14 +1082,21 @@ class _CameraFeed(QWidget):
     def __init__(self):
         super().__init__()
         self.image = None
+        self.status_message = ""
         self.setMinimumSize(780, 650)
 
     def set_frame(self, frame):
+        self.status_message = ""
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         h, w, channels = rgb.shape
         self.image = QImage(
             rgb.data, w, h, channels*w, QImage.Format.Format_RGB888
         ).copy()
+        self.update()
+
+    def set_status_message(self, message):
+        self.image = None
+        self.status_message = message
         self.update()
 
     def paintEvent(self, event):
@@ -949,6 +1111,14 @@ class _CameraFeed(QWidget):
                 (self.width()-pixmap.width())//2,
                 (self.height()-pixmap.height())//2,
                 pixmap,
+            )
+        elif self.status_message:
+            painter.setPen(QColor("#334155"))
+            painter.setFont(QFont("Noto Sans", 11, QFont.Weight.DemiBold))
+            painter.drawText(
+                self.rect().adjusted(40, 30, -40, -30),
+                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                self.status_message,
             )
 
 
@@ -1127,6 +1297,7 @@ class SimulationWindow(QMainWindow):
         self.vision = VisionCore()
         self.ground_x, self.ground_y, self.ground_heading = *ORIGIN, 0.0
         self.pose = None
+        self.physical_pose = None
         self.route = []
         self.route_index = 0
         self.route_stops = {}
@@ -1143,6 +1314,15 @@ class SimulationWindow(QMainWindow):
         self.last_result = None
         self._camera_background = None
         self._camera_background_key = None
+        self.physical_capture = None
+        self.physical_camera_device = None
+        self.physical_vision = None
+        self.physical_background_device = None
+        self.latest_physical_frame = None
+        self.latest_physical_result = None
+        self.physical_camera_sources = []
+        self._physical_cameras_scanned = False
+        self._physical_retry_after = 0.0
         self._last_animation = time.monotonic()
         self._build_ui()
         self._animation_timer = QTimer(self)
@@ -1176,16 +1356,57 @@ class SimulationWindow(QMainWindow):
         self.view_switcher.addItems([
             "Digital Twin Floor Map (Annotated)",
             "Overhead Camera Feed (Raw / Warped Vision Overlay)",
+            "Live Physical USB Camera (Real Hardware Feed)",
         ])
         switch_row.addWidget(self.view_switcher)
+        switch_row.addWidget(QLabel("CAMERA"))
+        self.camera_select = QComboBox()
+        self.camera_select.addItem("Select a physical camera…", -1)
+        self.camera_select.setMinimumWidth(180)
+        self.camera_select.currentIndexChanged.connect(
+            self.select_physical_camera
+        )
+        switch_row.addWidget(self.camera_select)
+        refresh_cameras = QPushButton("Refresh Cameras")
+        refresh_cameras.clicked.connect(self.refresh_physical_cameras)
+        switch_row.addWidget(refresh_cameras)
         switch_row.addStretch()
         left_layout.addLayout(switch_row)
+
+        self.physical_camera_tools = QWidget()
+        physical_tools_row = QHBoxLayout(self.physical_camera_tools)
+        physical_tools_row.setContentsMargins(0, 0, 0, 0)
+        physical_tools_row.addWidget(QLabel("PHYSICAL FEED"))
+        self.physical_feed_mode = QComboBox()
+        self.physical_feed_mode.addItems([
+            "Rectified Top-Down View (700 × 300 mm)",
+            "Raw Camera Feed (Annotated)",
+        ])
+        self.physical_feed_mode.currentIndexChanged.connect(
+            self._refresh_physical_feed
+        )
+        physical_tools_row.addWidget(self.physical_feed_mode)
+        self.capture_background_button = QPushButton(
+            "Capture Empty Board (BG)"
+        )
+        self.capture_background_button.clicked.connect(
+            self._capture_empty_board_background
+        )
+        physical_tools_row.addWidget(self.capture_background_button)
+        self.background_status = QLabel("BG: not captured")
+        physical_tools_row.addWidget(self.background_status)
+        physical_tools_row.addStretch()
+        self.physical_camera_tools.hide()
+        left_layout.addWidget(self.physical_camera_tools)
+
         self.views = QStackedWidget()
         self.map_canvas = FloorPlanCanvas(self)
         self.camera_feed = _CameraFeed()
+        self.physical_camera_feed = _CameraFeed()
         self.views.addWidget(self.map_canvas)
         self.views.addWidget(self.camera_feed)
-        self.view_switcher.currentIndexChanged.connect(self.views.setCurrentIndex)
+        self.views.addWidget(self.physical_camera_feed)
+        self.view_switcher.currentIndexChanged.connect(self.change_view)
         left_layout.addWidget(self.views, 1)
         body.addLayout(left_layout, 2)
 
@@ -1226,6 +1447,7 @@ class SimulationWindow(QMainWindow):
         status = QGroupBox("DIGITAL MAP & LIVE POSE")
         grid = QGridLayout(status)
         self.status_values = {}
+        self.status_labels = {}
         for row, (key, name) in enumerate([
             ("pose", "Rover Pose"),
             ("ground_pose", "Ground Truth Pose"),
@@ -1235,10 +1457,12 @@ class SimulationWindow(QMainWindow):
             ("target", "Target Rack Status"),
             ("error", "Live Localization Error"),
         ]):
-            grid.addWidget(QLabel(name), row, 0)
+            label = QLabel(name)
+            grid.addWidget(label, row, 0)
             value = QLabel("--")
             value.setStyleSheet("font-weight: 700; color: #1E3A8A;")
             grid.addWidget(value, row, 1)
+            self.status_labels[key] = label
             self.status_values[key] = value
         right.addWidget(status)
 
@@ -1551,7 +1775,7 @@ class SimulationWindow(QMainWindow):
         if result["transform"] is not None:
             board_to_warp = np.array([
                 [localization.RECTIFIED_PIXELS_PER_MM, 0, 0],
-                [0, -localization.RECTIFIED_PIXELS_PER_MM, localization.WARP_H],
+                [0, localization.RECTIFIED_PIXELS_PER_MM, 0],
                 [0, 0, 1],
             ], dtype=np.float64)
             return cv2.warpPerspective(
@@ -1560,7 +1784,531 @@ class SimulationWindow(QMainWindow):
             )
         return output
 
+    def change_view(self, index):
+        self.views.setCurrentIndex(index)
+        self.physical_camera_tools.setVisible(index == 2)
+        self.physical_feed_mode.setEnabled(index == 2)
+        self.capture_background_button.setEnabled(
+            index == 2 and self.physical_capture is not None
+        )
+        if index != 2:
+            self._release_physical_camera()
+            if hasattr(self, "_vision_timer"):
+                self._vision_timer.setInterval(100)
+            return
+
+        self.pose = {
+            "x_mm": self.ground_x,
+            "y_mm": self.ground_y,
+            "angle_deg": self.ground_heading,
+        }
+        self._vision_timer.setInterval(33)
+        self._physical_retry_after = 0.0
+        if self.physical_vision is None:
+            try:
+                self.physical_vision = PhysicalCameraVision()
+            except (ImportError, RuntimeError) as exc:
+                self.physical_camera_feed.set_status_message(
+                    f"Unable to initialize AprilTag vision: {exc}"
+                )
+                self.status_values["tracking"].setText("Vision unavailable")
+                return
+        if not self._physical_cameras_scanned:
+            self.refresh_physical_cameras()
+        else:
+            self.select_physical_camera()
+
+    def refresh_physical_cameras(self):
+        sources = camera.discover_camera_sources()
+        self.physical_camera_sources = sources
+        self._physical_cameras_scanned = True
+        self.camera_select.blockSignals(True)
+        self.camera_select.clear()
+        self.camera_select.addItem("Select a physical camera…", -1)
+        selected_index = 0
+        for source_index, source in enumerate(sources):
+            self.camera_select.addItem(source["label"], source_index)
+            if selected_index == 0 and source.get("external", False):
+                selected_index = source_index + 1
+        self.camera_select.setCurrentIndex(selected_index)
+        self.camera_select.blockSignals(False)
+        if self.view_switcher.currentIndex() == 2:
+            self.select_physical_camera()
+
+    def select_physical_camera(self, _index=None):
+        if self.view_switcher.currentIndex() != 2:
+            return
+        source_index = self.camera_select.currentData()
+        if source_index is None or source_index < 0:
+            self._release_physical_camera()
+            self.physical_pose = None
+            self.physical_camera_feed.set_status_message(
+                PHYSICAL_CAMERA_SELECT_MESSAGE
+            )
+            self._update_status(
+                {"anchors": [], "mode": "Camera not selected"},
+                physical=True,
+            )
+            return
+        source = self.physical_camera_sources[source_index]
+        if (
+            self.physical_vision is not None
+            and self.physical_background_device is not None
+            and self.physical_background_device != source["label"]
+        ):
+            self.physical_vision.clear_background()
+            self.physical_background_device = None
+            self.background_status.setText("BG: not captured")
+        self._open_physical_camera(source)
+
+    def _open_physical_camera(self, device):
+        self._release_physical_camera()
+        if self.physical_vision is None:
+            self.physical_camera_feed.set_status_message(
+                "AprilTag vision is not initialized"
+            )
+            return False
+        capture = camera.get_camera_source(device)
+        if capture is not None:
+            capture.set(cv2.CAP_PROP_FPS, 30)
+            capture.set(cv2.CAP_PROP_CONVERT_RGB, 1)
+            self.physical_capture = capture
+            self.physical_camera_device = device["label"]
+            self.physical_vision.reset()
+            self.physical_pose = None
+            self.latest_physical_frame = None
+            self.latest_physical_result = None
+            self.capture_background_button.setEnabled(
+                self.view_switcher.currentIndex() == 2
+            )
+            return True
+        self._physical_retry_after = time.monotonic() + 2.0
+        self.physical_pose = None
+        self.physical_camera_feed.set_status_message(
+            f"{PHYSICAL_CAMERA_ERROR}\nSelected: {device['label']}"
+        )
+        self._update_status(
+            {"anchors": [], "mode": "Camera unavailable"},
+            physical=True,
+        )
+        return False
+
+    def _release_physical_camera(self):
+        if self.physical_capture is not None:
+            self.physical_capture.release()
+        self.physical_capture = None
+        self.physical_camera_device = None
+        self.capture_background_button.setEnabled(False)
+
+    @staticmethod
+    def _physical_warp_geometry(result):
+        board_to_warp = np.array([
+            [1.0, 0.0, 0.0],
+            [0.0, -1.0, localization.BOARD_H_MM],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        image_to_warp = board_to_warp @ result["transform"]
+        anchor_zero = next(
+            (anchor for anchor in result["anchors"] if anchor.tag_id == 0),
+            None,
+        )
+        anchor_zero_point = (
+            np.asarray(anchor_zero.center, dtype=np.float32).reshape(1, 2)
+            if anchor_zero is not None
+            else np.asarray(
+                [localization.BOARD_ANCHORS_MM[0]], dtype=np.float32
+            )
+        )
+        projected = localization.LocalizationMixin.transform_points(
+            anchor_zero_point,
+            image_to_warp if anchor_zero is not None else board_to_warp,
+        )[0]
+        rotated = (
+            projected[0] > localization.BOARD_W_MM / 2.0
+            and projected[1] > localization.BOARD_H_MM / 2.0
+        )
+        return image_to_warp, rotated
+
+    @staticmethod
+    def _warehouse_points_to_rectified(points, rotated):
+        mapped = np.asarray(points, dtype=np.float32).reshape(-1, 2).copy()
+        if not rotated:
+            mapped[:, 0] = localization.BOARD_W_MM - mapped[:, 0]
+            mapped[:, 1] = localization.BOARD_H_MM - mapped[:, 1]
+        return mapped
+
+    def _draw_warehouse_ar_overlay(self, frame, rotated):
+        height, width = frame.shape[:2]
+        fill_layer = frame.copy()
+        for rack in RACKS:
+            corners = self._warehouse_points_to_rectified(
+                [
+                    (rack["left"], rack["top"]),
+                    (rack["right"], rack["bottom"]),
+                ],
+                rotated,
+            )
+            left = int(np.clip(round(float(corners[:, 0].min())), 0, width - 1))
+            right = int(np.clip(round(float(corners[:, 0].max())), 0, width - 1))
+            top = int(np.clip(round(float(corners[:, 1].min())), 0, height - 1))
+            bottom = int(np.clip(round(float(corners[:, 1].max())), 0, height - 1))
+            fill = (220, 252, 231) if rack["target"] else (225, 233, 241)
+            cv2.rectangle(fill_layer, (left, top), (right, bottom), fill, -1)
+        cv2.addWeighted(fill_layer, 0.34, frame, 0.66, 0.0, dst=frame)
+
+        for rack in RACKS:
+            corners = self._warehouse_points_to_rectified(
+                [
+                    (rack["left"], rack["top"]),
+                    (rack["right"], rack["bottom"]),
+                ],
+                rotated,
+            )
+            left = int(round(float(corners[:, 0].min())))
+            right = int(round(float(corners[:, 0].max())))
+            top = int(round(float(corners[:, 1].min())))
+            bottom = int(round(float(corners[:, 1].max())))
+            color = (54, 160, 74) if rack["target"] else (105, 121, 139)
+            cv2.rectangle(frame, (left, top), (right, bottom), color, 1)
+            label = rack["name"]
+            (text_width, text_height), _ = cv2.getTextSize(
+                label, cv2.FONT_HERSHEY_SIMPLEX, 0.34, 1
+            )
+            label_left = max(0, (left + right - text_width) // 2)
+            label_top = max(text_height + 2, top - 3)
+            cv2.putText(
+                frame,
+                label,
+                (label_left, label_top),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.34,
+                (48, 62, 78),
+                1,
+                cv2.LINE_AA,
+            )
+
+        route_points = []
+        if self.route_index < len(self.route):
+            route_points = self._warehouse_points_to_rectified([
+                (self.ground_x, self.ground_y),
+                *self.route[self.route_index:],
+            ], rotated)
+        dash_color = (250, 165, 96)
+        for start, end in zip(route_points, route_points[1:]):
+            delta = np.asarray(end, dtype=np.float32) - start
+            length = float(np.linalg.norm(delta))
+            if length <= 0.0:
+                continue
+            direction = delta / length
+            for offset in np.arange(0.0, length, 14.0):
+                first = np.rint(
+                    np.asarray(start) + direction * offset
+                ).astype(int)
+                last = np.rint(
+                    np.asarray(start) + direction * min(offset + 8.0, length)
+                ).astype(int)
+                cv2.line(
+                    frame,
+                    tuple(first),
+                    tuple(last),
+                    dash_color,
+                    2,
+                    cv2.LINE_AA,
+                )
+
+        if len(self.traversed) > 1:
+            trail = np.rint(
+                self._warehouse_points_to_rectified(self.traversed, rotated)
+            ).astype(np.int32).reshape(-1, 1, 2)
+            cv2.polylines(
+                frame, [trail], False, (16, 185, 129), 3, cv2.LINE_AA
+            )
+        if self.traversed:
+            last_point = self._warehouse_points_to_rectified(
+                [self.traversed[-1]], rotated
+            )[0]
+            last = tuple(np.rint(last_point).astype(int))
+            cv2.circle(frame, last, 4, (16, 185, 129), -1, cv2.LINE_AA)
+
+        center = self._warehouse_points_to_rectified(
+            [(self.ground_x, self.ground_y)], rotated
+        )[0]
+        angle = np.radians(
+            self.ground_heading if rotated else self.ground_heading + 180.0
+        )
+        rotation = np.array([
+            [np.cos(angle), -np.sin(angle)],
+            [np.sin(angle), np.cos(angle)],
+        ])
+        half = ROVER_BODY_MM / 2.0
+        body = np.array([
+            [-half, -half], [half, -half],
+            [half, half], [-half, half],
+        ], dtype=np.float32)
+        body = np.rint(body @ rotation.T + center).astype(np.int32)
+        body_polygon = body.reshape(-1, 1, 2)
+        cv2.fillPoly(frame, [body_polygon], (230, 150, 50), cv2.LINE_AA)
+        cv2.polylines(
+            frame, [body_polygon], True, (29, 78, 216), 2, cv2.LINE_AA
+        )
+        tag_size = int(ROVER_TAG_MM)
+        tag = np.rot90(make_tag_texture(20), 2).copy()
+        tag = cv2.resize(
+            tag, (tag_size, tag_size), interpolation=cv2.INTER_NEAREST
+        )
+        tag_rotation = cv2.getRotationMatrix2D(
+            ((tag_size - 1) / 2.0, (tag_size - 1) / 2.0),
+            -float(np.degrees(angle)),
+            1.0,
+        )
+        tag = cv2.warpAffine(
+            tag, tag_rotation, (tag_size, tag_size),
+            flags=cv2.INTER_NEAREST,
+            borderValue=255,
+        )
+        tag = cv2.cvtColor(tag, cv2.COLOR_GRAY2BGR)
+        tag_left = int(round(center[0] - tag_size / 2.0))
+        tag_top = int(round(center[1] - tag_size / 2.0))
+        x0, x1 = max(0, tag_left), min(width, tag_left + tag_size)
+        y0, y1 = max(0, tag_top), min(height, tag_top + tag_size)
+        if x0 < x1 and y0 < y1:
+            frame[y0:y1, x0:x1] = tag[
+                y0 - tag_top:y1 - tag_top,
+                x0 - tag_left:x1 - tag_left,
+            ]
+            cv2.rectangle(frame, (x0, y0), (x1 - 1, y1 - 1), (29, 78, 216), 1)
+        arrow_end = tuple(np.rint(
+            center + np.array([np.cos(angle), np.sin(angle)]) * 22.0
+        ).astype(int))
+        rover_center = tuple(np.rint(center).astype(int))
+        cv2.arrowedLine(
+            frame,
+            rover_center,
+            arrow_end,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+            tipLength=0.35,
+        )
+        cv2.putText(
+            frame,
+            "ROVER TAG 20",
+            (rover_center[0] + 22, rover_center[1] - 8),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.38,
+            (29, 78, 216),
+            1,
+            cv2.LINE_AA,
+        )
+
+    def _annotated_physical_frame(self, frame, result):
+        if self.physical_feed_mode.currentIndex() != 0:
+            output = frame.copy()
+
+            def draw_raw_box(points, label, color, thickness):
+                polygon = np.rint(points).astype(np.int32).reshape(-1, 1, 2)
+                cv2.polylines(
+                    output, [polygon], True, color, thickness, cv2.LINE_AA
+                )
+                x = int(np.min(polygon[:, 0, 0]))
+                y = max(20, int(np.min(polygon[:, 0, 1]) - 7))
+                cv2.putText(
+                    output, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, (255, 255, 255), 3, cv2.LINE_AA,
+                )
+                cv2.putText(
+                    output, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, color, 1, cv2.LINE_AA,
+                )
+
+            for detection in result["anchors"]:
+                draw_raw_box(
+                    detection.corners,
+                    f"Anchor {detection.tag_id}",
+                    localization.ANCHOR_COLOR_BGR,
+                    2,
+                )
+            for tag_id, tracked in result["tagged_detections"].items():
+                pose = tracked["pose"]
+                draw_raw_box(
+                    tracked["detection"].corners,
+                    f"Tag {tag_id} ({pose['x_mm']:.0f}, {pose['y_mm']:.0f}, "
+                    f"{pose['angle_deg']:.0f} deg)",
+                    localization.TAGGED_COLOR_BGR,
+                    3,
+                )
+            for object_id, detection, stable in result["untagged"]:
+                draw_raw_box(
+                    detection["box_px"],
+                    f"Obj {object_id} ({stable['x_mm']:.0f}, "
+                    f"{stable['y_mm']:.0f})",
+                    localization.UNTAGGED_COLOR_BGR,
+                    2,
+                )
+            return output
+
+        if result["transform"] is None:
+            return None
+        image_to_warp, rotated = self._physical_warp_geometry(result)
+        rectified = cv2.warpPerspective(
+            frame,
+            image_to_warp,
+            (
+                int(localization.BOARD_W_MM),
+                int(localization.BOARD_H_MM),
+            ),
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(255, 255, 255),
+        )
+        if rotated:
+            rectified = cv2.rotate(rectified, cv2.ROTATE_180)
+
+        self._draw_warehouse_ar_overlay(rectified, rotated)
+
+        def warped_points(points):
+            points = localization.LocalizationMixin.transform_points(
+                np.asarray(points, dtype=np.float32), image_to_warp
+            )
+            if rotated:
+                points[:, 0] = rectified.shape[1] - 1 - points[:, 0]
+                points[:, 1] = rectified.shape[0] - 1 - points[:, 1]
+            return np.rint(points).astype(np.int32).reshape(-1, 1, 2)
+
+        def draw_rectified_box(points, label, color, thickness):
+            polygon = warped_points(points)
+            cv2.polylines(
+                rectified, [polygon], True, color, thickness, cv2.LINE_AA
+            )
+            x = int(np.min(polygon[:, 0, 0]))
+            y = max(12, int(np.min(polygon[:, 0, 1]) - 4))
+            cv2.putText(
+                rectified,
+                label,
+                (x, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.34,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                rectified,
+                label,
+                (x, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.34,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
+
+        for detection in result["anchors"]:
+            draw_rectified_box(
+                detection.corners,
+                f"Anchor {detection.tag_id}",
+                localization.ANCHOR_COLOR_BGR,
+                2,
+            )
+        for tag_id, tracked in result["tagged_detections"].items():
+            pose = tracked["pose"]
+            x_mm = (
+                localization.BOARD_W_MM - pose["x_mm"]
+                if rotated else pose["x_mm"]
+            )
+            y_mm = pose["y_mm"] if rotated else (
+                localization.BOARD_H_MM - pose["y_mm"]
+            )
+            draw_rectified_box(
+                tracked["detection"].corners,
+                f"Tag {tag_id} ({x_mm:.0f}, {y_mm:.0f})",
+                localization.TAGGED_COLOR_BGR,
+                3,
+            )
+        for object_id, detection, stable in result["untagged"]:
+            x_mm = (
+                localization.BOARD_W_MM - stable["x_mm"]
+                if rotated else stable["x_mm"]
+            )
+            y_mm = stable["y_mm"] if rotated else (
+                localization.BOARD_H_MM - stable["y_mm"]
+            )
+            draw_rectified_box(
+                detection["box_px"],
+                f"Obj {object_id} ({x_mm:.0f}, {y_mm:.0f})",
+                localization.UNTAGGED_COLOR_BGR,
+                2,
+            )
+        return rectified
+
+    def _refresh_physical_feed(self, _index=None):
+        if (
+            self.latest_physical_frame is None
+            or self.latest_physical_result is None
+        ):
+            return
+        frame = self._annotated_physical_frame(
+            self.latest_physical_frame, self.latest_physical_result
+        )
+        if frame is None:
+            self.physical_camera_feed.set_status_message(
+                "Waiting for 4 reference anchors to rectify the 700 × 300 mm board"
+            )
+            return
+        self.physical_camera_feed.set_frame(frame)
+
+    def _capture_empty_board_background(self):
+        if (
+            self.physical_vision is None
+            or self.latest_physical_frame is None
+            or self.physical_camera_device is None
+        ):
+            self.background_status.setText("BG: camera unavailable")
+            return
+        self.physical_vision.capture_background(self.latest_physical_frame)
+        self.physical_background_device = self.physical_camera_device
+        self.background_status.setText("BG: captured")
+
+    def _tick_physical_camera(self):
+        if self.physical_vision is None:
+            return
+        if self.physical_capture is None:
+            source_index = self.camera_select.currentData()
+            if (
+                source_index is not None
+                and source_index >= 0
+                and time.monotonic() >= self._physical_retry_after
+            ):
+                self.select_physical_camera()
+            return
+
+        read_ok, frame = camera.read_frame(self.physical_capture)
+        if not read_ok or frame is None:
+            self._release_physical_camera()
+            self._physical_retry_after = time.monotonic() + 2.0
+            self.physical_pose = None
+            self.latest_physical_frame = None
+            self.latest_physical_result = None
+            self.physical_camera_feed.set_status_message(
+                PHYSICAL_CAMERA_ERROR
+            )
+            result = {"anchors": [], "mode": "Camera unavailable"}
+            self._update_status(result, physical=True)
+            self._record_telemetry(result, physical=True)
+            return
+
+        self.latest_physical_frame = frame.copy()
+        result = self.physical_vision.process(frame)
+        self.latest_physical_result = result
+        self.last_result = result
+        self.physical_pose = result["rover"]
+        self._update_status(result, physical=True)
+        self._refresh_physical_feed()
+        self._record_telemetry(result, physical=True)
+
     def tick(self):
+        if self.view_switcher.currentIndex() == 2:
+            self._tick_physical_camera()
+            return
         self._update_highlight()
         target_key = next(
             (rack["key"] for rack in RACKS if rack["target"]), None
@@ -1604,16 +2352,97 @@ class SimulationWindow(QMainWindow):
         now = time.monotonic()
         dt = min(now - self._last_animation, 0.05)
         self._last_animation = now
+        if self.view_switcher.currentIndex() == 2:
+            self.pose = {
+                "x_mm": self.ground_x,
+                "y_mm": self.ground_y,
+                "angle_deg": self.ground_heading,
+            }
+            self._move_rover(dt)
+            self.pose = {
+                "x_mm": self.ground_x,
+                "y_mm": self.ground_y,
+                "angle_deg": self.ground_heading,
+            }
+            point = (self.ground_x, self.ground_y)
+            if (
+                not self.traversed
+                or np.hypot(
+                    point[0] - self.traversed[-1][0],
+                    point[1] - self.traversed[-1][1],
+                ) >= 0.5
+            ):
+                self.traversed.append(point)
+            self._update_highlight()
+            self.map_canvas.update()
+            return
         self._move_rover(dt)
         self._update_highlight()
         self.map_canvas.update()
 
-    def _update_status(self, result):
-        if self.pose is None:
-            self.status_values["pose"].setText(
-                "Waiting for rover tag" if len(result["anchors"]) == 12
-                else "Vision pending"
+    def _update_status(self, result, physical=False):
+        if physical:
+            self.status_labels["ground_pose"].setText(
+                "Physical Object (VX, VY, θ)"
             )
+            self.status_values["pose"].setText(
+                f"({self.ground_x:.1f}, {self.ground_y:.1f}, "
+                f"{self.ground_heading:.1f}°)"
+            )
+            if self.physical_pose is None:
+                self.status_values["ground_pose"].setText(
+                    "No physical object detected"
+                )
+                self.status_values["route"].setText(
+                    "No board object detected"
+                )
+                self.status_values["target"].setText(
+                    "Waiting for tagged or untagged object"
+                )
+            else:
+                physical_pose = self.physical_pose
+                self.status_values["ground_pose"].setText(
+                    f"VX {physical_pose['x_mm']:.1f}, "
+                    f"VY {physical_pose['y_mm']:.1f}, "
+                    f"θ {physical_pose['angle_deg']:.1f}°"
+                )
+                overlay_x = (
+                    localization.BOARD_W_MM - physical_pose["x_mm"]
+                )
+                overlay_y = physical_pose["y_mm"]
+                nearest = min(
+                    RACKS,
+                    key=lambda rack: np.hypot(
+                        overlay_x - rack["x"], overlay_y - rack["y"]
+                    ),
+                )
+                self.status_values["route"].setText(
+                    f"Nearest zone: {nearest['key']}"
+                )
+                self.status_values["target"].setText(
+                    f"{nearest['key']} · {nearest['sku']}"
+                )
+
+            reprojection_error = result.get("error")
+            self.status_values["error"].setText(
+                f"Homography reprojection: {reprojection_error:.2f} mm"
+                if reprojection_error is not None
+                else "Not localized"
+            )
+            self.status_values["tracking"].setText(
+                f"{'ACTIVE' if len(result['anchors']) == 12 else 'SEARCHING'}"
+                f" — {len(result['anchors'])}/12 Anchors"
+            )
+            self.status_values["homography"].setText(result["mode"])
+            return
+
+        self.status_labels["ground_pose"].setText("Ground Truth Pose")
+        if self.pose is None:
+            if len(result["anchors"]) == 12:
+                pose_message = "Waiting for rover tag"
+            else:
+                pose_message = "Vision pending"
+            self.status_values["pose"].setText(pose_message)
             self.status_values["error"].setText("Not localized")
         else:
             self.status_values["pose"].setText(
@@ -1639,6 +2468,7 @@ class SimulationWindow(QMainWindow):
             f"{'ACTIVE' if count == 12 else 'SEARCHING'} — {count}/12 Anchors"
         )
         self.status_values["homography"].setText(result["mode"])
+
         command = self.target_select.currentData()
         next_rack_key = next(
             (
@@ -1672,23 +2502,32 @@ class SimulationWindow(QMainWindow):
             self.status_values["route"].setText("—")
             self.status_values["target"].setText("No active target")
 
-    def _record_telemetry(self, result):
+    def _record_telemetry(self, result, physical=False):
         self.frame_index += 1
         if self.frame_index % 2:
             return
-        vision_x = "" if self.pose is None else f"{self.pose['x_mm']:.2f}"
-        vision_y = "" if self.pose is None else f"{self.pose['y_mm']:.2f}"
+        measurement = self.physical_pose if physical else self.pose
+        vision_x = "" if measurement is None else f"{measurement['x_mm']:.2f}"
+        vision_y = "" if measurement is None else f"{measurement['y_mm']:.2f}"
         error = ""
         vision_heading = ""
-        if self.pose is not None:
-            error = f"{np.hypot(self.pose['x_mm']-self.ground_x, self.pose['y_mm']-self.ground_y):.2f}"
-            vision_heading = f"{self.pose['angle_deg']:.1f}"
+        if measurement is not None:
+            vision_heading = f"{measurement['angle_deg']:.1f}"
+            if not physical:
+                position_error = np.hypot(
+                    measurement['x_mm'] - self.ground_x,
+                    measurement['y_mm'] - self.ground_y,
+                )
+                error = f"{position_error:.2f}"
+        if physical and result.get("error") is not None:
+            error = f"{result['error']:.2f}"
         elapsed = time.monotonic() - self.start_time
         row_data = [
             f"{elapsed:.1f}", vision_x, vision_y,
-            f"{self.ground_x:.2f}", f"{self.ground_y:.2f}", error,
+            "" if physical else f"{self.ground_x:.2f}",
+            "" if physical else f"{self.ground_y:.2f}", error,
             vision_heading,
-            f"{(self.ground_heading + 180) % 360 - 180:.1f}",
+            "" if physical else f"{(self.ground_heading + 180) % 360 - 180:.1f}",
         ]
         self.telemetry.append(row_data)
         row = self.table.rowCount()
@@ -1697,6 +2536,14 @@ class SimulationWindow(QMainWindow):
             self.table.setItem(row, column, QTableWidgetItem(value))
         if self.table.rowCount() > 150:
             self.table.removeRow(0)
+
+    def closeEvent(self, event):
+        self._vision_timer.stop()
+        self._animation_timer.stop()
+        self._release_physical_camera()
+        if self.physical_vision is not None:
+            self.physical_vision.close()
+        event.accept()
 
     def export_csv(self):
         path = Path(__file__).resolve().with_name("warehouse_telemetry.csv")
